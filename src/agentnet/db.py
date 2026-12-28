@@ -284,12 +284,12 @@ class PostgresConnection:
         if psycopg is None:
             raise RuntimeError("psycopg is required when DATABASE_URL is configured.")
         self._dsn = dsn
-        self._conn = psycopg.connect(dsn, autocommit=False)
+        self._conn = psycopg.connect(dsn, autocommit=False, prepare_threshold=None)
 
     def _ensure_open(self) -> None:
         if self._conn.closed or self._conn.broken:
             assert psycopg is not None
-            self._conn = psycopg.connect(self._dsn, autocommit=False)
+            self._conn = psycopg.connect(self._dsn, autocommit=False, prepare_threshold=None)
 
     def execute(self, sql: str, params: Sequence[Any] | None = None) -> _CompatCursor:
         self._ensure_open()
