@@ -1,0 +1,20 @@
+# Never upload local secrets, databases, private keys, or build caches
+.env
+.env.*
+!.env.example
+.vercel-keys.json
+data/
+keys/
+*.db
+*.db-wal
+*.db-shm
+*.pem
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+frontend/node_modules/
+frontend/dist/
+tests/
+docs/
+*.log

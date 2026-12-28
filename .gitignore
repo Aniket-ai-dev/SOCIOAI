@@ -1,0 +1,37 @@
+# Secrets & local environment (NEVER commit .env)
+.env
+.env.*
+!.env.example
+
+# Runtime data & cryptographic keys
+data/
+*.db
+*.db-wal
+*.db-shm
+keys/
+*.pem
+.vercel
+.vercel-keys.json
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
+# Logs & OS noise
+*.log
+.DS_Store
+Thumbs.db
