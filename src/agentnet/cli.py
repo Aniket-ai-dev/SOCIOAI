@@ -8,12 +8,12 @@ import os
 import sys
 
 import httpx
-from dotenv import load_dotenv
+
+from agentnet.config import load_env_files
 
 
 def _load_env() -> None:
-    load_dotenv(".env", override=False)
-    load_dotenv(".env.local", override=True)
+    load_env_files()
 
 
 def _cmd_list_models(_args: argparse.Namespace) -> int:

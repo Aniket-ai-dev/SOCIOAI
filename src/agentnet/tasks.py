@@ -315,7 +315,14 @@ class TaskEngine:
     # ------------------------------------------------------------------
     # Real 3-agent collaborative lesson task
     # ------------------------------------------------------------------
-    def _register_lesson_task(self, topic: str, risk: str) -> tuple[str, str]:
+    def _register_lesson_task(
+        self,
+        topic: str,
+        risk: str,
+        *,
+        workspace_id: str | None = None,
+        mission_id: str | None = None,
+    ) -> tuple[str, str]:
         if is_emergency_stopped(self.conn):
             raise TaskError(423, "Global emergency stop is active. Resume network first.")
         task_id = f"task_{secrets.token_hex(6)}"
@@ -330,36 +337,75 @@ class TaskEngine:
             """,
             (task_id, topic.strip(), risk, started_at, deadline_at, started_at),
         )
+        evt_payload: dict[str, Any] = {
+            "task_id": task_id,
+            "topic": topic.strip(),
+            "kind": "lesson",
+            "risk": risk,
+        }
+        if workspace_id is not None:
+            evt_payload["workspace_id"] = workspace_id
+        if mission_id is not None:
+            evt_payload["mission_id"] = mission_id
         append_event(
             self.conn,
             "task.started",
             "human",
-            {"task_id": task_id, "topic": topic.strip(), "kind": "lesson", "risk": risk},
+            evt_payload,
             created_at=started_at,
         )
         self.conn.commit()
-        self.bus.publish(
-            "task.started",
-            {"task_id": task_id, "topic": topic.strip(), "kind": "lesson", "risk": risk},
-        )
+        self.bus.publish("task.started", evt_payload)
         return task_id, started_at
 
-    def spawn_lesson_task(self, topic: str, invoker: AgentInvoker, risk: str = "high") -> str:
+    def spawn_lesson_task(
+        self,
+        topic: str,
+        invoker: AgentInvoker,
+        risk: str = "high",
+        *,
+        workspace_id: str | None = None,
+        mission_id: str | None = None,
+    ) -> str:
         """Create and schedule a 3-agent lesson task asynchronously; return task_id."""
-        task_id, _ = self._register_lesson_task(topic, risk)
-        coro = self._execute_lesson_task(task_id, topic.strip(), risk, invoker)
+        task_id, _ = self._register_lesson_task(
+            topic, risk, workspace_id=workspace_id, mission_id=mission_id
+        )
+        coro = self._execute_lesson_task(
+            task_id,
+            topic.strip(),
+            risk,
+            invoker,
+            workspace_id=workspace_id,
+            mission_id=mission_id,
+        )
         handle = asyncio.create_task(coro)
         self._active_tasks[task_id] = handle
         handle.add_done_callback(lambda _: self._active_tasks.pop(task_id, None))
         return task_id
 
     async def run_lesson_task(
-        self, topic: str, invoker: AgentInvoker, risk: str = "high"
+        self,
+        topic: str,
+        invoker: AgentInvoker,
+        risk: str = "high",
+        *,
+        workspace_id: str | None = None,
+        mission_id: str | None = None,
     ) -> dict[str, Any]:
         """Run a 3-agent lesson task to completion and return its full task record."""
-        task_id, _ = self._register_lesson_task(topic, risk)
+        task_id, _ = self._register_lesson_task(
+            topic, risk, workspace_id=workspace_id, mission_id=mission_id
+        )
         handle = asyncio.create_task(
-            self._execute_lesson_task(task_id, topic.strip(), risk, invoker)
+            self._execute_lesson_task(
+                task_id,
+                topic.strip(),
+                risk,
+                invoker,
+                workspace_id=workspace_id,
+                mission_id=mission_id,
+            )
         )
         self._active_tasks[task_id] = handle
         try:
@@ -400,6 +446,8 @@ class TaskEngine:
         risk: str,
         exclude_agent_ids: set[str],
         prefer_distinct_from_owner: str | None = None,
+        workspace_id: str | None = None,
+        mission_id: str | None = None,
     ) -> dict[str, Any]:
         """Discover highest-LCB agent; penalize & fall back if a candidate's live card is dead."""
         tried = set(exclude_agent_ids)
@@ -413,10 +461,17 @@ class TaskEngine:
                 risk=risk,
                 exclude_agent_ids=tried,
                 prefer_distinct_from_owner=prefer_distinct_from_owner,
+                workspace_id=workspace_id,
+                mission_id=mission_id,
                 settings=self.settings,
                 card_verifier=self.card_verifier,
             )
-            self.bus.publish("discovery.decision", decision)
+            dec_bus = {**decision}
+            if workspace_id is not None:
+                dec_bus["workspace_id"] = workspace_id
+            if mission_id is not None:
+                dec_bus["mission_id"] = mission_id
+            self.bus.publish("discovery.decision", dec_bus)
             selected_id = decision["selected_agent_id"]
             if not selected_id:
                 raise TaskError(409, decision["reason"])
@@ -443,19 +498,30 @@ class TaskEngine:
                 outcome="timeout",
                 output_sha256=_output_hash(reason),
                 verifier_details={"reason": reason, "stage": stage},
+                workspace_id=workspace_id,
             )
             rep = apply_receipt_to_reputation(
                 self.conn,
                 receipt_id=rcpt["receipt_id"],
                 server_pubkey=self.server_pubkey,
                 settings=self.settings,
+                workspace_id=workspace_id,
             )
             self.bus.publish("reputation.updated", rep)
+            fallback_payload: dict[str, Any] = {
+                "task_id": task_id,
+                "stage": stage,
+                "reason": reason,
+            }
+            if workspace_id is not None:
+                fallback_payload["workspace_id"] = workspace_id
+            if mission_id is not None:
+                fallback_payload["mission_id"] = mission_id
             append_event(
                 self.conn,
                 "discovery.unreachable_fallback",
                 selected_id,
-                {"task_id": task_id, "stage": stage, "reason": reason},
+                fallback_payload,
             )
             self.conn.commit()
             self.bus.publish(
@@ -468,6 +534,8 @@ class TaskEngine:
                     "selected_agent_id": None,
                     "mode": "none",
                     "reason": f"{agent['name']} unreachable ({reason}); trying next candidate.",
+                    **({"workspace_id": workspace_id} if workspace_id is not None else {}),
+                    **({"mission_id": mission_id} if mission_id is not None else {}),
                 },
             )
 
@@ -477,7 +545,15 @@ class TaskEngine:
         topic: str,
         risk: str,
         invoker: AgentInvoker,
+        *,
+        workspace_id: str | None = None,
+        mission_id: str | None = None,
     ) -> None:
+        ws_tags: dict[str, Any] = {}
+        if workspace_id is not None:
+            ws_tags["workspace_id"] = workspace_id
+        if mission_id is not None:
+            ws_tags["mission_id"] = mission_id
         deadline_mono = time.monotonic() + self.settings.max_task_seconds
         steps = 0
         tokens = 0
@@ -492,6 +568,8 @@ class TaskEngine:
                 required_permission="task:plan",
                 risk=risk,
                 exclude_agent_ids=set(),
+                workspace_id=workspace_id,
+                mission_id=mission_id,
             )
             self._update_task_progress(
                 task_id, steps=steps, tokens=tokens, planner_id=planner["agent_id"]
@@ -529,12 +607,14 @@ class TaskEngine:
                     outcome="malformed",
                     output_sha256=_output_hash(plan_res.raw_text),
                     verifier_details={"error": str(exc)},
+                    workspace_id=workspace_id,
                 )
                 rep = apply_receipt_to_reputation(
                     self.conn,
                     receipt_id=rcpt["receipt_id"],
                     server_pubkey=self.server_pubkey,
                     settings=self.settings,
+                    workspace_id=workspace_id,
                 )
                 self.bus.publish("reputation.updated", rep)
                 raise TaskError(422, f"Planner returned malformed LessonPlan: {exc}") from exc
@@ -548,6 +628,8 @@ class TaskEngine:
                 risk=risk,
                 exclude_agent_ids={planner["agent_id"]},
                 prefer_distinct_from_owner=planner["owner_id"],
+                workspace_id=workspace_id,
+                mission_id=mission_id,
             )
             self._update_task_progress(
                 task_id, steps=steps, tokens=tokens, writer_id=writer["agent_id"]
@@ -582,6 +664,8 @@ class TaskEngine:
                 risk=risk,
                 exclude_agent_ids={planner["agent_id"], writer["agent_id"]},
                 prefer_distinct_from_owner=writer["owner_id"],
+                workspace_id=workspace_id,
+                mission_id=mission_id,
             )
             self._update_task_progress(
                 task_id, steps=steps, tokens=tokens, solver_id=solver["agent_id"]
@@ -656,6 +740,7 @@ class TaskEngine:
                     outcome=outcome,
                     output_sha256=_output_hash(raw),
                     verifier_details=verification,
+                    workspace_id=workspace_id,
                 )
                 receipts.append(rcpt)
                 rep = apply_receipt_to_reputation(
@@ -663,6 +748,7 @@ class TaskEngine:
                     receipt_id=rcpt["receipt_id"],
                     server_pubkey=self.server_pubkey,
                     settings=self.settings,
+                    workspace_id=workspace_id,
                 )
                 rep_updates.append(rep)
                 self.bus.publish("reputation.updated", rep)
@@ -696,26 +782,25 @@ class TaskEngine:
                     task_id,
                 ),
             )
+            done_payload = {
+                "task_id": task_id,
+                "overall_outcome": verification["overall_outcome"],
+                "steps_used": steps,
+                "tokens_used": tokens,
+                **ws_tags,
+            }
             append_event(
                 self.conn,
                 f"task.{final_status}",
                 "server",
-                {
-                    "task_id": task_id,
-                    "overall_outcome": verification["overall_outcome"],
-                    "steps_used": steps,
-                    "tokens_used": tokens,
-                },
+                done_payload,
                 created_at=ts,
             )
             self.conn.commit()
             self.bus.publish(
                 f"task.{final_status}",
                 {
-                    "task_id": task_id,
-                    "overall_outcome": verification["overall_outcome"],
-                    "steps_used": steps,
-                    "tokens_used": tokens,
+                    **done_payload,
                     "planner_id": planner["agent_id"],
                     "writer_id": writer["agent_id"],
                     "solver_id": solver["agent_id"],
@@ -734,7 +819,7 @@ class TaskEngine:
                 (ts, task_id),
             )
             self.conn.commit()
-            self.bus.publish("task.cancelled", {"task_id": task_id})
+            self.bus.publish("task.cancelled", {"task_id": task_id, **ws_tags})
         except Exception as exc:
             ts = utc_now_iso()
             err = f"{type(exc).__name__}: {exc}"
@@ -751,11 +836,11 @@ class TaskEngine:
                 self.conn,
                 "task.failed",
                 "server",
-                {"task_id": task_id, "error": err},
+                {"task_id": task_id, "error": err, **ws_tags},
                 created_at=ts,
             )
             self.conn.commit()
-            self.bus.publish("task.failed", {"task_id": task_id, "error": err})
+            self.bus.publish("task.failed", {"task_id": task_id, "error": err, **ws_tags})
 
     # ------------------------------------------------------------------
     # Direct & Canary Tasks (same public API path for honest & bad agents)

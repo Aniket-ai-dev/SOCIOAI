@@ -122,3 +122,22 @@ Tracks only verified, actually executed milestones for **AgentNet & Agent Town**
   - `frontend`: `npx tsc --noEmit && npm run build` → `dist/assets/index-CZxgLxci.js` (`2,588.19 kB`), `dist/study/index.html` (`True`), `dist/study/assets/index-Be_I8u6M.js` (`598370` bytes).
   - Secret scan across `src/`, `api/`, `tests/`, `vercel.json`: `0` matches.
 - **Not yet done / user actions required:** `vercel` CLI is missing locally (`npm i -g vercel`), no `.git` repo exists yet, and cloud provisioning (`vercel login`, `vercel link`, `vercel install neon`, uploading Secret env vars, `vercel --prod`) requires interactive Vercel account authentication. Note Postgres SQL path has unit-tested dialect translation, **not yet run against a live Neon Postgres instance** (first live check happens after `vercel install neon`).
+
+## Live GitHub Push & Vercel Production Deployment
+- **Status:** Complete and verified live (`READY`).
+- **GitHub:** `https://github.com/Aniket-ai-dev/SOCIOAI` (`main`, root commit `854063c`, `prepare_threshold=None` pooler fix `c8adc92`).
+- **Vercel Project:** `socioai` (`prj_GREPGzVwos8wyHcLMOAnBtmWNAx8`, `Framework Preset: Services`, region `iad1`, connected to `Aniket-ai-dev/SOCIOAI`).
+- **Database:** Neon Postgres `socioai-db` (`free_v3` Free tier, region `iad1`, Production only, `DATABASE_URL` pooled + `prepare_threshold=None` in `src/agentnet/db.py`).
+- **Environment Variables:** `GEMINI_API_KEY` (Secret), `ADMIN_TOKEN` (Secret), `AGENTNET_KEYS_JSON` (Secret, 7 Ed25519 keys, local temp file deleted), `GEMINI_MODEL=gemini-3.5-flash-lite` (Config).
+- **Production URL:** `https://socioai-brown.vercel.app` (Deployment ID: `dpl_HE5xgBGAxDvRM53BDXGCc9WJCids`, build duration `44.9s`).
+- **Live Verification (via `vercel curl`):**
+  - `GET /` → `Agent Town — AgentNet Trust & Verification Observatory`
+  - `GET /study/` and `GET /study` → `Study Studio — Verified AI Tutoring Workspace` (`index-Be_I8u6M.js` served, `599435` bytes incl. transfer output)
+  - `GET /api/health` → `{"status":"ok","gemini_configured":true,"gemini_model":"gemini-3.5-flash-lite","emergency_stop":false,"agent_count":3,"task_count":0,"serverless":true}`
+  - `GET /.well-known/agent-card.json` & `/agents/planner-alpha/.well-known/agent-card.json` → HTTPS URLs with EdDSA JWS signatures
+  - `GET /api/events/poll?since_seq=-1` → `{"events":[],"latest_seq":6}`
+  - `POST /api/control/emergency-stop` (unauth) → `{"detail":"Missing Bearer admin token."}` (401)
+  - **Live 3-agent Gemini task on Vercel + Neon Postgres:** `task_467fedf84bee` `completed` in `19s` (`3519` tokens, `4` steps), both equations (`x**2 - 5*x + 6 = 0` → `["2","3"]`, `x**2 - 9*x + 20 = 0` → `["4","5"]`) SymPy `pass` + `writer_solver_agree: true`, all 3 agents moved `0.5000 -> 0.6000` (`lcb_after: 0.344`), 3 signed receipts issued.
+  - `GET /api/audit/verify` (post-task) → `{"ok":true,"count":17,"head_hash":"530732b138a2b016eb9872a5be6aed5bbe56f141e654d4c9dacd8f8cfc0b6128","error_seq":null,"error_reason":null}`
+  - `vercel logs -q level:error` → `0` errors returned.
+- **Note for public sharing:** Vercel Authentication (`deploymentProtection: ["vercel_authentication"]`) is currently enabled on `socioai`. Turn it off for Production (or scope to Preview only) in Vercel Project Settings → Deployment Protection when ready for public visitors. Rate limiting (`3` tasks / 10 min / IP, `20` / 24h global) is already live in app code. Also note `vercel curl` added a Protection Bypass secret to the project (can be revoked anytime in settings).

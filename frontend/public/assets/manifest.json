@@ -1,0 +1,68 @@
+{
+  "name": "SocioAI — The Living Network (Starter Isometric Voxel 2.5D)",
+  "version": "1.0.0",
+  "projection": {
+    "type": "isometric_diamond",
+    "tileWidth": 64,
+    "tileHeight": 32,
+    "mapWidthTiles": 48,
+    "mapHeightTiles": 36,
+    "voxelUnitHeight": 14
+  },
+  "rendering": {
+    "engine": "phaser@4.3.0",
+    "pixelArt": true,
+    "roundPixels": true,
+    "scaling": "nearest-neighbor",
+    "lightingDirection": "top-left warm key, cool right shadow face"
+  },
+  "palette": {
+    "grassTop": "#74b04e",
+    "grassAlt": "#69a245",
+    "grassEdgeLeft": "#4e7c32",
+    "grassEdgeRight": "#3e6526",
+    "stoneRoad": "#c4bcae",
+    "stoneRoadAlt": "#b6ae9f",
+    "water": "#3b8ec2",
+    "waterHighlight": "#74c7f0",
+    "parchment": "#fbf8f1",
+    "ink": "#1f2933",
+    "slateBlue": "#2f4858",
+    "mossGreen": "#2f6b4f",
+    "terracotta": "#a63d2f",
+    "ochre": "#c48a1d"
+  },
+  "anchors": {
+    "terrainDiamond": [0.5, 0.5],
+    "building": [0.5, 0.78],
+    "character": [0.5, 0.9],
+    "prop": [0.5, 0.88]
+  },
+  "buildings": {
+    "starterSlice": [
+      "town_hall",
+      "discovery_plaza",
+      "workshop",
+      "verification_tower",
+      "security_gate"
+    ],
+    "plannedExpansion": [
+      "agent_guild",
+      "trust_observatory",
+      "knowledge_library",
+      "quarantine_district"
+    ]
+  },
+  "characterStates": [
+    "idle",
+    "walking",
+    "working",
+    "thinking",
+    "verified_success",
+    "failed",
+    "paused",
+    "quarantined",
+    "revoked"
+  ],
+  "assetsSource": "Original procedural pixel-art textures generated deterministically in WorldAssetLoader.ts (MIT/first-party; zero mixed external AI assets)."
+}

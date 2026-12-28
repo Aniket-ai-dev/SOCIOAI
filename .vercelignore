@@ -2,6 +2,9 @@
 .env
 .env.*
 !.env.example
+*firebase*adminsdk*.json
+service-account*.json
+firebase-credentials*.json
 .vercel-keys.json
 data/
 keys/

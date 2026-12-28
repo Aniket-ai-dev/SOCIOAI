@@ -14,6 +14,39 @@ from agentnet.identity import canonical_json_bytes, sha256_hex
 
 GENESIS_HASH = "0" * 64
 _PG_AUDIT_LOCK_ID = 741901
+PRIVATE_AUDIT_PREFIXES = (
+    "auth.human_login",
+    "auth.dev_login",
+    "auth.logout",
+    "auth.logout_all",
+    "auth.firebase_rejected",
+    "auth.account_linked",
+    "auth.link_rejected",
+    "workspace.",
+    "mission.",
+    "control.workspace_",
+    "civilization.",
+    "building.",
+    "resource.",
+    "contribution.",
+    "marketplace.",
+    "workforce.",
+    "governance.",
+    "collab.",
+    "network.",
+)
+
+
+def is_public_audit_event(event_type: str) -> bool:
+    """Return False for tenant-private events that must never leak on public endpoints."""
+    return not event_type.startswith(PRIVATE_AUDIT_PREFIXES)
+
+
+def is_public_audit_record(event_type: str, payload: dict[str, Any] | None) -> bool:
+    """Return False for tenant-private event prefixes OR any payload tagged with workspace_id."""
+    if not is_public_audit_event(event_type):
+        return False
+    return not (isinstance(payload, dict) and payload.get("workspace_id") is not None)
 
 
 @dataclass(frozen=True)
@@ -109,8 +142,10 @@ def list_events(
     *,
     since_seq: int = 0,
     limit: int = 100,
+    public_only: bool = False,
 ) -> list[dict[str, Any]]:
-    """Fetch audit records in ascending seq order."""
+    """Fetch audit records in ascending seq order (optionally excluding tenant-private events)."""
+    fetch_limit = limit * 5 if public_only else limit
     rows = conn.execute(
         """
         SELECT seq, event_type, actor_id, payload_json, prev_hash, entry_hash, created_at
@@ -119,20 +154,28 @@ def list_events(
         ORDER BY seq ASC
         LIMIT ?
         """,
-        (since_seq, limit),
+        (since_seq, fetch_limit),
     ).fetchall()
-    return [
-        {
-            "seq": int(r["seq"]),
-            "event_type": str(r["event_type"]),
-            "actor_id": str(r["actor_id"]),
-            "payload": json.loads(r["payload_json"]),
-            "prev_hash": str(r["prev_hash"]),
-            "entry_hash": str(r["entry_hash"]),
-            "created_at": str(r["created_at"]),
-        }
-        for r in rows
-    ]
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        evt_type = str(r["event_type"])
+        payload = json.loads(r["payload_json"])
+        if public_only and not is_public_audit_record(evt_type, payload):
+            continue
+        out.append(
+            {
+                "seq": int(r["seq"]),
+                "event_type": evt_type,
+                "actor_id": str(r["actor_id"]),
+                "payload": payload,
+                "prev_hash": str(r["prev_hash"]),
+                "entry_hash": str(r["entry_hash"]),
+                "created_at": str(r["created_at"]),
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
 
 
 def verify_chain(conn: sqlite3.Connection) -> AuditVerifyResult:

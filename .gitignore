@@ -2,6 +2,9 @@
 .env
 .env.*
 !.env.example
+*firebase*adminsdk*.json
+service-account*.json
+firebase-credentials*.json
 
 # Runtime data & cryptographic keys
 data/
@@ -38,3 +41,4 @@ Thumbs.db
 
 .vercel
 .env*
+docs/verification/

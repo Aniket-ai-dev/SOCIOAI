@@ -187,14 +187,12 @@ CREATE INDEX IF NOT EXISTS idx_rep_events_agent ON reputation_events(agent_id, c
 CREATE INDEX IF NOT EXISTS idx_decisions_task ON decision_logs(task_id);
 """
 
-SCHEMA_SQL_PG = (
-    SCHEMA_SQL.replace(
-        "seq INTEGER PRIMARY KEY AUTOINCREMENT,",
-        "seq BIGINT PRIMARY KEY,",
-    ).replace(
-        " REAL ",
-        " DOUBLE PRECISION ",
-    )
+SCHEMA_SQL_PG = SCHEMA_SQL.replace(
+    "seq INTEGER PRIMARY KEY AUTOINCREMENT,",
+    "seq BIGINT PRIMARY KEY,",
+).replace(
+    " REAL ",
+    " DOUBLE PRECISION ",
 )
 
 
@@ -245,9 +243,7 @@ def translate_sqlite_to_pg(sql: str) -> str:
     if "INSERT OR IGNORE INTO" in upper:
         idx = upper.index("INSERT OR IGNORE INTO")
         translated = (
-            translated[:idx]
-            + "INSERT INTO"
-            + translated[idx + len("INSERT OR IGNORE INTO") :]
+            translated[:idx] + "INSERT INTO" + translated[idx + len("INSERT OR IGNORE INTO") :]
         )
         stripped = translated.rstrip()
         if stripped.endswith(";"):
@@ -364,7 +360,9 @@ def connect(db_path: str | Path, *, database_url: str = "") -> Any:
 
 
 def init_db(db_path: str | Path, *, database_url: str = "") -> None:
-    """Create schema tables and default control state if absent (SQLite or Postgres)."""
+    """Create schema tables, default control state, and apply versioned migrations."""
+    from agentnet.migrations import run_migrations
+
     conn = connect(db_path, database_url=database_url)
     try:
         conn.executescript(SCHEMA_SQL_PG if is_postgres(conn) else SCHEMA_SQL)
@@ -376,6 +374,20 @@ def init_db(db_path: str | Path, *, database_url: str = "") -> None:
             (utc_now_iso(),),
         )
         conn.commit()
+        run_migrations(conn)
+    finally:
+        conn.close()
+
+
+@contextmanager
+def connection_scope(db_path: str | Path, *, database_url: str = "") -> Iterator[Any]:
+    """Yield an isolated per-request DB connection and close it cleanly afterward."""
+    conn = connect(db_path, database_url=database_url)
+    try:
+        yield conn
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 

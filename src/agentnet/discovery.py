@@ -54,6 +54,8 @@ def discover_agent(
     risk: str = "high",
     exclude_agent_ids: set[str] | None = None,
     prefer_distinct_from_owner: str | None = None,
+    workspace_id: str | None = None,
+    mission_id: str | None = None,
     settings: Settings,
     rng: random.Random | None = None,
     card_verifier: Callable[[dict[str, Any]], tuple[bool, str]] | None = None,
@@ -232,19 +234,24 @@ def discover_agent(
             ts,
         ),
     )
+    decision_payload: dict[str, Any] = {
+        "decision_id": decision_id,
+        "task_id": task_id,
+        "stage": stage,
+        "required_skill": required_skill,
+        "selected_agent_id": selected_id,
+        "mode": mode,
+        "reason": reason,
+    }
+    if workspace_id is not None:
+        decision_payload["workspace_id"] = workspace_id
+    if mission_id is not None:
+        decision_payload["mission_id"] = mission_id
     append_event(
         conn,
         "discovery.decision",
         "discovery",
-        {
-            "decision_id": decision_id,
-            "task_id": task_id,
-            "stage": stage,
-            "required_skill": required_skill,
-            "selected_agent_id": selected_id,
-            "mode": mode,
-            "reason": reason,
-        },
+        decision_payload,
         created_at=ts,
     )
     conn.commit()
@@ -263,17 +270,86 @@ def discover_agent(
 
 
 def list_decisions(
-    conn: sqlite3.Connection, *, task_id: str | None = None, limit: int = 50
+    conn: sqlite3.Connection,
+    *,
+    task_id: str | None = None,
+    limit: int = 50,
+    allowed_workspace_ids: set[str] | None = None,
+    include_all: bool = True,
 ) -> list[dict[str, Any]]:
-    if task_id:
-        rows = conn.execute(
-            "SELECT * FROM decision_logs WHERE task_id = ? ORDER BY created_at DESC LIMIT ?",
-            (task_id, limit),
-        ).fetchall()
+    """List Beta LCB decisions, excluding private workspace missions unless authorized."""
+    if include_all:
+        if task_id:
+            rows = conn.execute(
+                "SELECT * FROM decision_logs WHERE task_id = ? ORDER BY created_at DESC LIMIT ?",
+                (task_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM decision_logs ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+    elif allowed_workspace_ids:
+        placeholders = ",".join("?" for _ in allowed_workspace_ids)
+        ws_params = sorted(allowed_workspace_ids)
+        if task_id:
+            rows = conn.execute(
+                f"""
+                SELECT d.* FROM decision_logs d
+                WHERE d.task_id = ?
+                  AND (
+                      NOT EXISTS (
+                          SELECT 1 FROM mission_task_links mtl WHERE mtl.task_id = d.task_id
+                      )
+                      OR EXISTS (
+                          SELECT 1 FROM mission_task_links mtl
+                          JOIN missions m ON m.mission_id = mtl.mission_id
+                          WHERE mtl.task_id = d.task_id AND m.workspace_id IN ({placeholders})
+                      )
+                  )
+                ORDER BY d.created_at DESC LIMIT ?
+                """,
+                [task_id, *ws_params, limit],
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"""
+                SELECT d.* FROM decision_logs d
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM mission_task_links mtl WHERE mtl.task_id = d.task_id
+                )
+                OR EXISTS (
+                    SELECT 1 FROM mission_task_links mtl
+                    JOIN missions m ON m.mission_id = mtl.mission_id
+                    WHERE mtl.task_id = d.task_id AND m.workspace_id IN ({placeholders})
+                )
+                ORDER BY d.created_at DESC LIMIT ?
+                """,
+                [*ws_params, limit],
+            ).fetchall()
     else:
-        rows = conn.execute(
-            "SELECT * FROM decision_logs ORDER BY created_at DESC LIMIT ?", (limit,)
-        ).fetchall()
+        if task_id:
+            rows = conn.execute(
+                """
+                SELECT d.* FROM decision_logs d
+                WHERE d.task_id = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM mission_task_links mtl WHERE mtl.task_id = d.task_id
+                  )
+                ORDER BY d.created_at DESC LIMIT ?
+                """,
+                (task_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT d.* FROM decision_logs d
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM mission_task_links mtl WHERE mtl.task_id = d.task_id
+                )
+                ORDER BY d.created_at DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
     return [
         {
             "decision_id": str(r["decision_id"]),

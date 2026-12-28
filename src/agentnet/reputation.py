@@ -16,8 +16,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 
 from agentnet.audit import append_event
 from agentnet.config import Settings
-from agentnet.db import parse_iso, utc_now, utc_now_iso
+from agentnet.db import is_postgres, parse_iso, utc_now, utc_now_iso
 from agentnet.identity import IdentityError, sign_receipt_payload, verify_receipt_signature
+
+_PG_REP_SEQ_LOCK_ID = 741930
 
 
 class ReputationError(ValueError):
@@ -27,6 +29,19 @@ class ReputationError(ValueError):
         super().__init__(message)
         self.status_code = status_code
         self.message = message
+
+
+def _lock_reputation_updates(conn: Any) -> None:
+    if is_postgres(conn):
+        conn.execute("SELECT pg_advisory_xact_lock(?)", (_PG_REP_SEQ_LOCK_ID,))
+
+
+def _next_rep_event_seq(conn: Any) -> int:
+    _lock_reputation_updates(conn)
+    row = conn.execute("SELECT MAX(event_seq) AS max_seq FROM reputation_events").fetchone()
+    if not row or row["max_seq"] is None:
+        return 1
+    return int(row["max_seq"]) + 1
 
 
 def beta_mean(alpha: float, beta: float) -> float:
@@ -155,6 +170,7 @@ def issue_signed_receipt(
     outcome: str,
     output_sha256: str,
     verifier_details: dict[str, Any],
+    workspace_id: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Create and Ed25519-sign a task receipt authorizing a reputation update."""
@@ -193,11 +209,19 @@ def issue_signed_receipt(
             sig_b64,
         ),
     )
+    audit_payload: dict[str, Any] = {
+        "receipt_id": receipt_id,
+        "task_id": task_id,
+        "agent_id": agent_id,
+        "outcome": outcome,
+    }
+    if workspace_id is not None:
+        audit_payload["workspace_id"] = workspace_id
     append_event(
         conn,
         "receipt.issued",
         "server",
-        {"receipt_id": receipt_id, "task_id": task_id, "agent_id": agent_id, "outcome": outcome},
+        audit_payload,
         created_at=issued_at,
     )
     conn.commit()
@@ -210,6 +234,7 @@ def apply_receipt_to_reputation(
     receipt_id: str,
     server_pubkey: Ed25519PublicKey,
     settings: Settings,
+    workspace_id: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Update an agent's Beta reputation strictly from a verified server-signed receipt."""
@@ -225,6 +250,9 @@ def apply_receipt_to_reputation(
         verify_receipt_signature(server_pubkey, body, str(rcpt["server_sig_b64"]))
     except IdentityError as exc:
         raise ReputationError(403, f"Receipt signature invalid: {exc}") from exc
+
+    # Serialize concurrent read-modify-write + event_seq + timestamp on Postgres.
+    _lock_reputation_updates(conn)
 
     already = conn.execute(
         "SELECT 1 FROM reputation_events WHERE receipt_id = ? AND reviewer_id IS NULL",
@@ -307,13 +335,14 @@ def apply_receipt_to_reputation(
         (new_alpha, new_beta, ts, passes, failures, agent_id),
     )
     event_id = f"rep_{secrets.token_hex(8)}"
+    event_seq = _next_rep_event_seq(conn)
     conn.execute(
         """
         INSERT INTO reputation_events (
             event_id, agent_id, receipt_id, reviewer_id,
             delta_alpha, delta_beta, effective_weight, reason,
-            alpha_after, beta_after, mean_after, lcb_after, created_at
-        ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            alpha_after, beta_after, mean_after, lcb_after, created_at, event_seq
+        ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             event_id,
@@ -328,22 +357,26 @@ def apply_receipt_to_reputation(
             new_mean,
             new_lcb,
             ts,
+            event_seq,
         ),
     )
+    rep_audit: dict[str, Any] = {
+        "event_id": event_id,
+        "receipt_id": receipt_id,
+        "outcome": outcome,
+        "delta_alpha": round(delta_alpha, 4),
+        "delta_beta": round(delta_beta, 4),
+        "mean_after": round(new_mean, 4),
+        "lcb_after": round(new_lcb, 4),
+        "reason": reason,
+    }
+    if workspace_id is not None:
+        rep_audit["workspace_id"] = workspace_id
     append_event(
         conn,
         "reputation.updated",
         agent_id,
-        {
-            "event_id": event_id,
-            "receipt_id": receipt_id,
-            "outcome": outcome,
-            "delta_alpha": round(delta_alpha, 4),
-            "delta_beta": round(delta_beta, 4),
-            "mean_after": round(new_mean, 4),
-            "lcb_after": round(new_lcb, 4),
-            "reason": reason,
-        },
+        rep_audit,
         created_at=ts,
     )
     conn.commit()
@@ -417,6 +450,9 @@ def submit_peer_review(
             )
         except IdentityError as exc:
             raise ReputationError(403, f"Forged or invalid receipt signature: {exc}") from exc
+
+    # Serialize concurrent peer-review duplicate checks, state updates, and event_seq on Postgres.
+    _lock_reputation_updates(conn)
 
     dup = conn.execute(
         "SELECT 1 FROM peer_reviews WHERE task_id = ? AND reviewer_id = ? AND subject_id = ?",
@@ -493,13 +529,14 @@ def submit_peer_review(
         f"prior_pair={pair_count}, scale={settings.review_bonus_scale})"
     )
     event_id = f"rep_{secrets.token_hex(8)}"
+    event_seq = _next_rep_event_seq(conn)
     conn.execute(
         """
         INSERT INTO reputation_events (
             event_id, agent_id, receipt_id, reviewer_id,
             delta_alpha, delta_beta, effective_weight, reason,
-            alpha_after, beta_after, mean_after, lcb_after, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            alpha_after, beta_after, mean_after, lcb_after, created_at, event_seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             event_id,
@@ -515,6 +552,7 @@ def submit_peer_review(
             mean_after,
             lcb_after,
             ts,
+            event_seq,
         ),
     )
     append_event(
@@ -551,10 +589,8 @@ def submit_peer_review(
     }
 
 
-def get_reputation_history(
-    conn: sqlite3.Connection, agent_id: str, limit: int = 100
-) -> list[dict[str, Any]]:
-    """Fetch chronological reputation events for charts and audits."""
+def get_reputation_history(conn: Any, agent_id: str, limit: int = 100) -> list[dict[str, Any]]:
+    """Fetch chronological reputation events for charts and audits (SQLite & Postgres safe)."""
     rows = conn.execute(
         """
         SELECT event_id, agent_id, receipt_id, reviewer_id,
@@ -562,7 +598,7 @@ def get_reputation_history(
                alpha_after, beta_after, mean_after, lcb_after, created_at
         FROM reputation_events
         WHERE agent_id = ?
-        ORDER BY created_at ASC, rowid ASC
+        ORDER BY created_at ASC, event_seq ASC, event_id ASC
         LIMIT ?
         """,
         (agent_id, limit),

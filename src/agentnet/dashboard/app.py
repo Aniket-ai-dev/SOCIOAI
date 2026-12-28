@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 import logging
-import os
-import sys
+import threading
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -20,7 +18,7 @@ from a2a.types import (
     AgentProvider,
     AgentSkill,
 )
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -34,9 +32,37 @@ from agentnet.agents.common import (
     verify_live_agent_card,
 )
 from agentnet.agents.roster import BootstrappedAgent, bootstrap_default_agents
-from agentnet.audit import append_event, list_events, verify_chain
+from agentnet.api.dependencies import (
+    get_db,
+    get_optional_user,
+    is_valid_admin_token,
+    require_admin_or_workspace_operator,
+)
+from agentnet.api.errors import RequestIDMiddleware
+from agentnet.api.routers import auth as auth_router
+from agentnet.api.routers import civilization as civilization_router
+from agentnet.api.routers import economy as economy_router
+from agentnet.api.routers import events as events_router
+from agentnet.api.routers import governance as governance_router
+from agentnet.api.routers import marketplace as marketplace_router
+from agentnet.api.routers import missions as missions_router
+from agentnet.api.routers import security as security_router
+from agentnet.api.routers import trust as trust_router
+from agentnet.api.routers import users as users_router
+from agentnet.api.routers import workforce as workforce_router
+from agentnet.api.routers import workspaces as workspaces_router
+from agentnet.api.routers import world as world_router
+from agentnet.audit import (
+    append_event,
+    is_public_audit_record,
+    list_events,
+    verify_chain,
+)
+from agentnet.auth.firebase import is_firebase_configured
+from agentnet.auth.permissions import get_workspace_role
+from agentnet.auth.sessions import AuthenticatedUser
 from agentnet.config import Settings, get_settings
-from agentnet.db import connect, init_db, utc_now_iso
+from agentnet.db import connect, connection_scope, init_db, utc_now_iso
 from agentnet.discovery import is_emergency_stopped, list_decisions
 from agentnet.identity import (
     IdentityError,
@@ -60,6 +86,8 @@ from agentnet.registry import (
     set_agent_status,
 )
 from agentnet.reputation import ReputationError, get_reputation_history, submit_peer_review
+from agentnet.security.isolation import run_isolated_simulation
+from agentnet.security.ssrf import SSRFError, safe_fetch_json
 from agentnet.tasks import AgentCallResult, EventBus, TaskEngine, TaskError
 
 logger = logging.getLogger("agentnet.app")
@@ -129,13 +157,6 @@ class RunAttackRequest(BaseModel):
     attack: str = Field(pattern=r"^(impersonation|fake_reviews|bad_work)$")
 
 
-_ATTACK_MODULES: dict[str, str] = {
-    "impersonation": "agentnet.attacks.impersonation",
-    "fake_reviews": "agentnet.attacks.fake_reviews",
-    "bad_work": "agentnet.attacks.bad_work",
-}
-
-
 def _build_coordinator_card(settings: Settings, server_priv: Any) -> dict[str, Any]:
     card = AgentCard(
         name="AgentNet Coordinator",
@@ -168,41 +189,28 @@ def _build_coordinator_card(settings: Settings, server_priv: Any) -> dict[str, A
     return card_to_dict(sign_agent_card(card, server_priv, kid="agentnet-coordinator"))
 
 
-def _require_admin(settings: Settings, authorization: str | None) -> str:
-    if not settings.admin_token:
-        raise HTTPException(
-            status_code=503,
-            detail="ADMIN_TOKEN is not configured on the server.",
-        )
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing Bearer admin token.")
-    provided = authorization.removeprefix("Bearer ").strip()
-    if not hmac.compare_digest(provided, settings.admin_token):
-        raise HTTPException(status_code=401, detail="Invalid admin token.")
-    return "admin"
-
-
 def create_app(settings: Settings | None = None) -> FastAPI:
-    """Build and wire the complete single-app AgentNet FastAPI server."""
+    """Build and wire the complete single-app AgentNet / SocioAI FastAPI server."""
     cfg = settings or get_settings()
     logging.basicConfig(level=getattr(logging, cfg.log_level, logging.INFO))
 
     init_db(cfg.db_path, database_url=cfg.database_url)
-    conn = connect(cfg.db_path, database_url=cfg.database_url)
+    # Dedicated connection reserved solely for TaskEngine; HTTP routes use per-request get_db.
+    engine_conn = connect(cfg.db_path, database_url=cfg.database_url)
     server_priv, server_pub = load_or_create_keypair_from_env_or_file(
         "server", cfg.keys_dir / "server.pem", settings=cfg
     )
     server_pub_b64 = pubkey_to_b64(server_pub)
-    conn.execute(
+    engine_conn.execute(
         """
         INSERT OR IGNORE INTO server_keys (key_id, pubkey_b64, created_at)
         VALUES ('server-primary', ?, ?)
         """,
         (server_pub_b64, utc_now_iso()),
     )
-    conn.commit()
+    engine_conn.commit()
 
-    bootstrapped: list[BootstrappedAgent] = bootstrap_default_agents(conn, cfg)
+    bootstrapped: list[BootstrappedAgent] = bootstrap_default_agents(engine_conn, cfg)
     bus = EventBus()
     token_ledger = TokenLedger()
     coordinator_card_dict = _build_coordinator_card(cfg, server_priv)
@@ -241,8 +249,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return True, "local"
         return await verify_live_agent_card(row, client)
 
+    engine_lock = threading.RLock()
     engine = TaskEngine(
-        conn,
+        engine_conn,
         cfg,
         server_priv,
         server_pub,
@@ -251,13 +260,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     def _audit_security_rejection(event_type: str, actor_id: str, reason: str, path: str) -> None:
-        append_event(
-            conn,
-            event_type,
-            actor_id,
-            {"reason": reason, "path": path},
-        )
-        conn.commit()
+        with connection_scope(cfg.db_path, database_url=cfg.database_url) as db:
+            append_event(
+                db,
+                event_type,
+                actor_id,
+                {"reason": reason, "path": path},
+            )
+            db.commit()
         bus.publish(
             "security.rejected",
             {"event_type": event_type, "actor_id": actor_id, "reason": reason, "path": path},
@@ -274,39 +284,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             _audit_security_rejection("auth.missing_id", "unknown", "Missing X-Agent-Id", path_q)
             raise HTTPException(status_code=401, detail="Missing X-Agent-Id header.")
 
-        row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
-        if not row:
-            _audit_security_rejection("auth.unknown_agent", agent_id, "Unknown agent_id", path_q)
-            raise HTTPException(status_code=401, detail=f"Unknown agent {agent_id!r}.")
-        if str(row["status"]) != "active":
-            reason = f"Agent status is {row['status']}"
-            _audit_security_rejection("auth.inactive_agent", agent_id, reason, path_q)
-            raise HTTPException(status_code=403, detail=reason)
+        with connection_scope(cfg.db_path, database_url=cfg.database_url) as db:
+            row = db.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+            if not row:
+                _audit_security_rejection(
+                    "auth.unknown_agent", agent_id, "Unknown agent_id", path_q
+                )
+                raise HTTPException(status_code=401, detail=f"Unknown agent {agent_id!r}.")
+            if str(row["status"]) != "active":
+                reason = f"Agent status is {row['status']}"
+                _audit_security_rejection("auth.inactive_agent", agent_id, reason, path_q)
+                raise HTTPException(status_code=403, detail=reason)
 
-        try:
-            verify_request_signature(
-                pubkey_from_b64(str(row["pubkey_b64"])),
-                method=request.method,
-                path_and_query=path_q,
-                timestamp=timestamp,
-                nonce=nonce,
-                signature_b64=signature,
-                body=raw_body,
-                replay_window_seconds=cfg.replay_window_seconds,
-            )
-        except IdentityError as exc:
-            _audit_security_rejection("auth.invalid_signature", agent_id, str(exc), path_q)
-            raise HTTPException(status_code=401, detail=str(exc)) from exc
+            try:
+                verify_request_signature(
+                    pubkey_from_b64(str(row["pubkey_b64"])),
+                    method=request.method,
+                    path_and_query=path_q,
+                    timestamp=timestamp,
+                    nonce=nonce,
+                    signature_b64=signature,
+                    body=raw_body,
+                    replay_window_seconds=cfg.replay_window_seconds,
+                )
+            except IdentityError as exc:
+                _audit_security_rejection("auth.invalid_signature", agent_id, str(exc), path_q)
+                raise HTTPException(status_code=401, detail=str(exc)) from exc
 
-        try:
-            check_and_record_nonce(conn, agent_id=agent_id, nonce=nonce)
-            conn.commit()
-        except RegistryError as exc:
-            conn.commit()
-            _audit_security_rejection("auth.replay_detected", agent_id, exc.message, path_q)
-            raise HTTPException(status_code=401, detail=exc.message) from exc
+            try:
+                check_and_record_nonce(db, agent_id=agent_id, nonce=nonce)
+                db.commit()
+            except RegistryError as exc:
+                db.commit()
+                _audit_security_rejection("auth.replay_detected", agent_id, exc.message, path_q)
+                raise HTTPException(status_code=401, detail=exc.message) from exc
 
-        return dict(row)
+            return dict(row)
 
     async def _a2a_invoker(
         stage: str,
@@ -353,15 +366,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             http_client_holder["client"] = client
             http_client_holder["local_client"] = local_client
             yield
-        conn.close()
+        engine_conn.close()
 
     app = FastAPI(
-        title="AgentNet & Agent Town",
-        version="0.1.0",
+        title="SocioAI — The Living Network (AgentNet)",
+        version="0.2.0",
         lifespan=lifespan,
     )
     app.state.settings = cfg
-    app.state.conn = conn
+    app.state.conn = engine_conn
     app.state.bus = bus
     app.state.engine = engine
     app.state.server_pubkey_b64 = server_pub_b64
@@ -369,16 +382,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.verify_live_card = _card_verifier_sync_shim
 
     cors_origins = ["http://127.0.0.1:5173", "http://localhost:5173"]
-    if cfg.public_base_url and cfg.public_base_url not in cors_origins:
-        cors_origins.append(cfg.public_base_url)
+    for origin in (cfg.public_base_url, cfg.public_app_url):
+        if origin and origin not in cors_origins:
+            cors_origins.append(origin)
 
+    app.add_middleware(RequestIDMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
-        allow_credentials=False,
+        allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    # Modular SocioAI routers
+    app.include_router(auth_router.router)
+    app.include_router(users_router.router)
+    app.include_router(workspaces_router.router)
+    app.include_router(missions_router.router)
+    app.include_router(events_router.router)
+    app.include_router(security_router.router)
+    app.include_router(trust_router.router)
+    app.include_router(world_router.router)
+    app.include_router(civilization_router.router)
+    app.include_router(economy_router.router)
+    app.include_router(marketplace_router.router)
+    app.include_router(workforce_router.router)
+    app.include_router(governance_router.router)
 
     # Mount live A2A 1.0 sub-apps (or signed card fallback when GEMINI_MODEL is unset).
     for item in bootstrapped:
@@ -408,11 +438,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse(coordinator_card_dict)
 
     @app.get("/api/health")
-    async def health() -> dict[str, Any]:
+    async def health(conn: Any = Depends(get_db)) -> dict[str, Any]:
         agent_count = int(conn.execute("SELECT COUNT(*) FROM agents").fetchone()[0])
         task_count = int(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
+        dev_ok = bool(
+            cfg.dev_auth_enabled and cfg.app_env == "development" and not cfg.is_serverless
+        )
         return {
             "status": "ok",
+            "app_env": cfg.app_env,
+            "auth_mode": "firebase"
+            if is_firebase_configured(cfg)
+            else ("dev_local" if dev_ok else "token_only"),
+            "worker_mode": cfg.mission_queue_backend,
             "gemini_configured": model_configured,
             "gemini_model": cfg.gemini_model or None,
             "emergency_stop": is_emergency_stopped(conn),
@@ -426,7 +464,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Owners & Registry
     # ------------------------------------------------------------------
     @app.get("/api/owners")
-    async def get_owners() -> list[dict[str, Any]]:
+    async def get_owners(conn: Any = Depends(get_db)) -> list[dict[str, Any]]:
         rows = conn.execute(
             "SELECT owner_id, display_name, pubkey_b64, status, created_at, approved_at "
             "FROM owners ORDER BY owner_id ASC"
@@ -436,9 +474,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/owners")
     async def create_owner(
         body: ApproveOwnerRequest,
+        request: Request,
         authorization: str | None = Header(default=None),
+        conn: Any = Depends(get_db),
     ) -> dict[str, Any]:
-        actor = _require_admin(cfg, authorization)
+        actor = require_admin_or_workspace_operator(
+            request, conn, cfg, authorization=authorization, min_role="admin"
+        )
         try:
             res = approve_owner(
                 conn,
@@ -456,9 +498,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def api_revoke_owner(
         owner_id: str,
         body: ReasonRequest,
+        request: Request,
         authorization: str | None = Header(default=None),
+        conn: Any = Depends(get_db),
     ) -> dict[str, Any]:
-        actor = _require_admin(cfg, authorization)
+        actor = require_admin_or_workspace_operator(
+            request, conn, cfg, authorization=authorization, min_role="admin"
+        )
         try:
             res = revoke_owner(conn, owner_id=owner_id, actor_id=actor, reason=body.reason)
         except RegistryError as exc:
@@ -471,6 +517,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body: ChallengeRequest,
         request: Request,
         authorization: str | None = Header(default=None),
+        conn: Any = Depends(get_db),
     ) -> dict[str, str]:
         enforce_write_rate_limit(conn, cfg, request, "challenges", authorization)
         return issue_challenge(
@@ -485,21 +532,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body: RegisterAgentRequest,
         request: Request,
         authorization: str | None = Header(default=None),
+        conn: Any = Depends(get_db),
     ) -> dict[str, Any]:
         enforce_write_rate_limit(conn, cfg, request, "register", authorization)
         card_dict = body.card
         if card_dict is None:
-            # Fetch live signed A2A AgentCard from endpoint_url/.well-known/agent-card.json.
+            # Fetch live signed A2A AgentCard with strict SSRF checks on host, IP & redirects.
             card_url = f"{body.endpoint_url.rstrip('/')}/.well-known/agent-card.json"
             try:
-                async with httpx.AsyncClient(timeout=5.0) as client:
-                    resp = await client.get(card_url)
-                if resp.status_code != 200:
+                status_code, fetched = await safe_fetch_json(
+                    card_url,
+                    allow_loopback=cfg.allow_loopback_agent_cards,
+                    timeout=5.0,
+                )
+                if status_code != 200:
                     raise HTTPException(
                         status_code=400,
-                        detail=f"Live AgentCard fetch returned HTTP {resp.status_code}: {card_url}",
+                        detail=f"Live AgentCard fetch returned HTTP {status_code}: {card_url}",
                     )
-                card_dict = resp.json()
+                card_dict = fetched
+            except SSRFError as exc:
+                _audit_security_rejection(
+                    "register.ssrf_blocked", body.agent_id, str(exc), "/api/agents/register"
+                )
+                raise HTTPException(
+                    status_code=400, detail=f"Endpoint URL blocked by SSRF policy: {exc}"
+                ) from exc
             except HTTPException:
                 raise
             except Exception as exc:
@@ -544,11 +602,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return profile
 
     @app.get("/api/agents")
-    async def api_list_agents() -> list[dict[str, Any]]:
+    async def api_list_agents(conn: Any = Depends(get_db)) -> list[dict[str, Any]]:
         return list_agent_profiles(conn, cfg)
 
     @app.get("/api/agents/{agent_id}")
-    async def api_get_agent(agent_id: str) -> dict[str, Any]:
+    async def api_get_agent(agent_id: str, conn: Any = Depends(get_db)) -> dict[str, Any]:
         try:
             return get_agent_profile(conn, agent_id, cfg)
         except RegistryError as exc:
@@ -558,9 +616,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def api_pause_agent(
         agent_id: str,
         body: ReasonRequest,
+        request: Request,
         authorization: str | None = Header(default=None),
+        conn: Any = Depends(get_db),
     ) -> dict[str, Any]:
-        actor = _require_admin(cfg, authorization)
+        actor = require_admin_or_workspace_operator(
+            request, conn, cfg, authorization=authorization, min_role="admin"
+        )
         try:
             res = set_agent_status(
                 conn, agent_id=agent_id, status="paused", actor_id=actor, reason=body.reason
@@ -574,9 +636,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def api_resume_agent(
         agent_id: str,
         body: ReasonRequest,
+        request: Request,
         authorization: str | None = Header(default=None),
+        conn: Any = Depends(get_db),
     ) -> dict[str, Any]:
-        actor = _require_admin(cfg, authorization)
+        actor = require_admin_or_workspace_operator(
+            request, conn, cfg, authorization=authorization, min_role="admin"
+        )
         try:
             res = set_agent_status(
                 conn, agent_id=agent_id, status="active", actor_id=actor, reason=body.reason
@@ -590,9 +656,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def api_revoke_agent(
         agent_id: str,
         body: ReasonRequest,
+        request: Request,
         authorization: str | None = Header(default=None),
+        conn: Any = Depends(get_db),
     ) -> dict[str, Any]:
-        actor = _require_admin(cfg, authorization)
+        actor = require_admin_or_workspace_operator(
+            request, conn, cfg, authorization=authorization, min_role="admin"
+        )
         try:
             res = set_agent_status(
                 conn, agent_id=agent_id, status="revoked", actor_id=actor, reason=body.reason
@@ -618,6 +688,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request: Request,
         wait: bool | None = Query(default=None),
         authorization: str | None = Header(default=None),
+        conn: Any = Depends(get_db),
     ) -> dict[str, Any]:
         if not model_configured:
             raise HTTPException(
@@ -639,16 +710,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body: CreateProblemTaskRequest,
         request: Request,
         authorization: str | None = Header(default=None),
+        conn: Any = Depends(get_db),
     ) -> dict[str, Any]:
         enforce_write_rate_limit(conn, cfg, request, "tasks_canary", authorization)
         try:
-            return engine.create_problem_task(
-                kind="canary",
-                target_agent_id=body.target_agent_id,
-                partner_agent_id=body.partner_agent_id,
-                equation=body.equation,
-                seed=body.seed,
-            )
+            with engine_lock:
+                return engine.create_problem_task(
+                    kind="canary",
+                    target_agent_id=body.target_agent_id,
+                    partner_agent_id=body.partner_agent_id,
+                    equation=body.equation,
+                    seed=body.seed,
+                )
         except TaskError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
@@ -657,16 +730,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body: CreateProblemTaskRequest,
         request: Request,
         authorization: str | None = Header(default=None),
+        conn: Any = Depends(get_db),
     ) -> dict[str, Any]:
         enforce_write_rate_limit(conn, cfg, request, "tasks_direct", authorization)
         try:
-            return engine.create_problem_task(
-                kind="direct",
-                target_agent_id=body.target_agent_id,
-                partner_agent_id=body.partner_agent_id,
-                equation=body.equation,
-                seed=body.seed,
-            )
+            with engine_lock:
+                return engine.create_problem_task(
+                    kind="direct",
+                    target_agent_id=body.target_agent_id,
+                    partner_agent_id=body.partner_agent_id,
+                    equation=body.equation,
+                    seed=body.seed,
+                )
         except TaskError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
@@ -680,11 +755,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
         try:
-            return engine.submit_task_output(
-                task_id=task_id,
-                agent_id=str(agent["agent_id"]),
-                solution_payload=req.solution,
-            )
+            with engine_lock:
+                return engine.submit_task_output(
+                    task_id=task_id,
+                    agent_id=str(agent["agent_id"]),
+                    solution_payload=req.solution,
+                )
         except TaskError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
@@ -692,88 +768,182 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def api_stop_task(
         task_id: str,
         body: ReasonRequest,
+        request: Request,
         authorization: str | None = Header(default=None),
+        conn: Any = Depends(get_db),
     ) -> dict[str, Any]:
-        actor = _require_admin(cfg, authorization)
+        link = conn.execute(
+            """
+            SELECT m.workspace_id
+            FROM mission_task_links mtl
+            JOIN missions m ON m.mission_id = mtl.mission_id
+            WHERE mtl.task_id = ?
+            LIMIT 1
+            """,
+            (task_id,),
+        ).fetchone()
+        linked_ws = str(link["workspace_id"]) if link else None
+        actor = require_admin_or_workspace_operator(
+            request,
+            conn,
+            cfg,
+            authorization=authorization,
+            workspace_id=linked_ws,
+            min_role="operator",
+        )
         try:
-            return engine.stop_task(task_id, actor_id=actor, reason=body.reason or "Stopped")
+            with engine_lock:
+                return engine.stop_task(task_id, actor_id=actor, reason=body.reason or "Stopped")
         except TaskError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
     @app.post("/api/control/emergency-stop")
     async def api_emergency_stop(
         body: ReasonRequest,
+        request: Request,
         authorization: str | None = Header(default=None),
+        conn: Any = Depends(get_db),
     ) -> dict[str, Any]:
-        actor = _require_admin(cfg, authorization)
-        return engine.emergency_stop(actor_id=actor, reason=body.reason or "Human emergency stop")
+        actor = require_admin_or_workspace_operator(
+            request, conn, cfg, authorization=authorization, min_role="admin"
+        )
+        with engine_lock:
+            return engine.emergency_stop(
+                actor_id=actor, reason=body.reason or "Human emergency stop"
+            )
 
     @app.post("/api/control/resume")
     async def api_resume_network(
+        request: Request,
         authorization: str | None = Header(default=None),
+        conn: Any = Depends(get_db),
     ) -> dict[str, Any]:
-        actor = _require_admin(cfg, authorization)
-        return engine.resume_network(actor_id=actor)
+        actor = require_admin_or_workspace_operator(
+            request, conn, cfg, authorization=authorization, min_role="admin"
+        )
+        with engine_lock:
+            return engine.resume_network(actor_id=actor)
 
     attack_lock = asyncio.Lock()
 
     @app.post("/api/lab/run-attack")
     async def api_run_attack(
         body: RunAttackRequest,
+        request: Request,
         authorization: str | None = Header(default=None),
+        conn: Any = Depends(get_db),
     ) -> dict[str, Any]:
-        """Run an unmodified public-API attack CLI subprocess (admin-token gated)."""
-        _require_admin(cfg, authorization)
-        module = _ATTACK_MODULES[body.attack]
+        """Legacy endpoint redirected to the isolated ephemeral attack sandbox."""
+        require_admin_or_workspace_operator(
+            request, conn, cfg, authorization=authorization, min_role="admin"
+        )
         if attack_lock.locked():
             raise HTTPException(
                 status_code=409,
                 detail="Another attack simulation is already running. Wait a moment.",
             )
         async with attack_lock:
-            env = os.environ.copy()
-            # Pass ADMIN_TOKEN via child env rather than CLI args.
-            env["ADMIN_TOKEN"] = cfg.admin_token
-            env["PYTHONIOENCODING"] = "utf-8"
-            cmd = [
-                sys.executable,
-                "-m",
-                module,
-                "--base-url",
-                cfg.public_base_url,
-            ]
-            if cfg.is_serverless:
-                cmd.append("--cleanup")
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                env=env,
-            )
-            try:
-                stdout_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=45.0)
-            except TimeoutError as exc:
-                proc.kill()
-                await proc.wait()
-                raise HTTPException(
-                    status_code=504,
-                    detail=f"Attack script {body.attack!r} timed out after 45s.",
-                ) from exc
-            output = (stdout_bytes or b"").decode("utf-8", errors="replace")
-            return {
-                "attack": body.attack,
-                "exit_code": int(proc.returncode or 0),
-                "output": output,
-            }
+            report = await run_isolated_simulation(body.attack)
+        return {
+            "attack": body.attack,
+            "exit_code": int(report["exit_code"]),
+            "environment_label": report["environment_label"],
+            "overall_verdict": report["overall_verdict"],
+            "output": report["output"],
+        }
 
     @app.get("/api/tasks")
-    async def api_list_tasks(limit: int = Query(default=40, ge=1, le=200)) -> list[dict[str, Any]]:
-        return engine.list_tasks(limit=limit)
+    async def api_list_tasks(
+        limit: int = Query(default=40, ge=1, le=200),
+        authorization: str | None = Header(default=None),
+        conn: Any = Depends(get_db),
+        user: AuthenticatedUser | None = Depends(get_optional_user),
+    ) -> list[dict[str, Any]]:
+        """List standalone legacy tasks (for /study/) plus caller's own workspace tasks.
+
+        Private workspace mission tasks are NEVER returned to anonymous callers or
+        unrelated workspaces. Valid ADMIN_TOKEN retains full ops visibility.
+        """
+        if is_valid_admin_token(cfg, authorization):
+            rows = conn.execute(
+                "SELECT task_id FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        elif user is not None:
+            ws_rows = conn.execute(
+                "SELECT workspace_id FROM workspace_members WHERE user_id = ?", (user.user_id,)
+            ).fetchall()
+            allowed_ws = sorted({str(r["workspace_id"]) for r in ws_rows})
+            if allowed_ws:
+                placeholders = ",".join("?" for _ in allowed_ws)
+                rows = conn.execute(
+                    f"""
+                    SELECT t.task_id
+                    FROM tasks t
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM mission_task_links mtl WHERE mtl.task_id = t.task_id
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM mission_task_links mtl
+                        JOIN missions m ON m.mission_id = mtl.mission_id
+                        WHERE mtl.task_id = t.task_id AND m.workspace_id IN ({placeholders})
+                    )
+                    ORDER BY t.created_at DESC LIMIT ?
+                    """,
+                    [*allowed_ws, limit],
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT t.task_id
+                    FROM tasks t
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM mission_task_links mtl WHERE mtl.task_id = t.task_id
+                    )
+                    ORDER BY t.created_at DESC LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT t.task_id
+                FROM tasks t
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM mission_task_links mtl WHERE mtl.task_id = t.task_id
+                )
+                ORDER BY t.created_at DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        temp_engine = TaskEngine(conn, cfg, server_priv, server_pub, bus)
+        return [temp_engine.get_task(str(r["task_id"])) for r in rows]
 
     @app.get("/api/tasks/{task_id}")
-    async def api_get_task(task_id: str) -> dict[str, Any]:
+    async def api_get_task(
+        task_id: str,
+        authorization: str | None = Header(default=None),
+        conn: Any = Depends(get_db),
+        user: AuthenticatedUser | None = Depends(get_optional_user),
+    ) -> dict[str, Any]:
+        # Enforce workspace scoping if task is linked to a private workspace mission.
+        link = conn.execute(
+            """
+            SELECT m.workspace_id
+            FROM mission_task_links mtl
+            JOIN missions m ON m.mission_id = mtl.mission_id
+            WHERE mtl.task_id = ?
+            LIMIT 1
+            """,
+            (task_id,),
+        ).fetchone()
+        if link and not is_valid_admin_token(cfg, authorization):
+            ws_id = str(link["workspace_id"])
+            if user is None or get_workspace_role(conn, ws_id, user.user_id) is None:
+                # Return 404 (not 403) so guessed task IDs never confirm mission existence.
+                raise HTTPException(status_code=404, detail=f"Unknown task {task_id!r}.")
+        temp_engine = TaskEngine(conn, cfg, server_priv, server_pub, bus)
         try:
-            return engine.get_task(task_id)
+            return temp_engine.get_task(task_id)
         except TaskError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
@@ -784,6 +954,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def api_submit_review(
         request: Request,
         authorization: str | None = Header(default=None),
+        conn: Any = Depends(get_db),
     ) -> dict[str, Any]:
         enforce_write_rate_limit(conn, cfg, request, "reviews", authorization)
         raw = await request.body()
@@ -813,13 +984,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/decisions")
     async def api_decisions(
-        task_id: str | None = None, limit: int = Query(default=50, ge=1, le=200)
+        task_id: str | None = None,
+        limit: int = Query(default=50, ge=1, le=200),
+        authorization: str | None = Header(default=None),
+        conn: Any = Depends(get_db),
+        user: AuthenticatedUser | None = Depends(get_optional_user),
     ) -> list[dict[str, Any]]:
-        return list_decisions(conn, task_id=task_id, limit=limit)
+        if is_valid_admin_token(cfg, authorization):
+            return list_decisions(conn, task_id=task_id, limit=limit, include_all=True)
+        allowed_ws: set[str] | None = None
+        if user is not None:
+            rows = conn.execute(
+                "SELECT workspace_id FROM workspace_members WHERE user_id = ?", (user.user_id,)
+            ).fetchall()
+            allowed_ws = {str(r["workspace_id"]) for r in rows}
+        return list_decisions(
+            conn,
+            task_id=task_id,
+            limit=limit,
+            allowed_workspace_ids=allowed_ws,
+            include_all=False,
+        )
 
     @app.get("/api/reputation/{agent_id}/history")
     async def api_rep_history(
-        agent_id: str, limit: int = Query(default=100, ge=1, le=500)
+        agent_id: str,
+        limit: int = Query(default=100, ge=1, le=500),
+        conn: Any = Depends(get_db),
     ) -> list[dict[str, Any]]:
         return get_reputation_history(conn, agent_id, limit=limit)
 
@@ -827,11 +1018,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def api_audit(
         since_seq: int = Query(default=0, ge=0),
         limit: int = Query(default=100, ge=1, le=500),
+        conn: Any = Depends(get_db),
     ) -> list[dict[str, Any]]:
-        return list_events(conn, since_seq=since_seq, limit=limit)
+        # Strictly exclude tenant-private events (auth/workspace/mission) from public endpoint.
+        return list_events(conn, since_seq=since_seq, limit=limit, public_only=True)
 
     @app.get("/api/audit/verify")
-    async def api_audit_verify() -> dict[str, Any]:
+    async def api_audit_verify(conn: Any = Depends(get_db)) -> dict[str, Any]:
         res = verify_chain(conn)
         return {
             "ok": res.ok,
@@ -842,23 +1035,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     # ------------------------------------------------------------------
-    # Live SSE Stream
+    # Live SSE Stream (legacy compatibility — public events only)
     # ------------------------------------------------------------------
     @app.get("/api/events/recent")
     async def api_events_recent(limit: int = Query(default=50, ge=1, le=200)) -> list[dict]:
-        return bus.recent(limit=limit)
+        return [
+            e
+            for e in bus.recent(limit=limit * 3)
+            if is_public_audit_record(e["event_type"], e["data"])
+        ][-limit:]
 
     @app.get("/api/events/poll")
     async def api_events_poll(
         since_seq: int = Query(default=-1, ge=-1),
         limit: int = Query(default=50, ge=1, le=200),
+        conn: Any = Depends(get_db),
     ) -> dict[str, Any]:
-        """Durable serverless-safe event polling backed by audit_log."""
+        """Durable serverless-safe event polling backed by public audit_log entries only."""
         latest_row = conn.execute("SELECT MAX(seq) FROM audit_log").fetchone()
         latest_seq = int(latest_row[0]) if (latest_row and latest_row[0] is not None) else 0
         if since_seq < 0:
             return {"events": [], "latest_seq": latest_seq}
-        rows = list_events(conn, since_seq=since_seq, limit=limit)
+        rows = list_events(conn, since_seq=since_seq, limit=limit, public_only=True)
         events = []
         for r in rows:
             raw_type = str(r["event_type"])
@@ -898,6 +1096,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         break
                     try:
                         evt = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        if not is_public_audit_record(evt.event_type, evt.data):
+                            continue
                         yield evt.format_sse()
                     except TimeoutError:
                         yield ": keepalive\n\n"

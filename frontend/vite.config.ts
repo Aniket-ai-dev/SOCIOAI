@@ -15,6 +15,15 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
-    chunkSizeWarningLimit: 2000,
+    chunkSizeWarningLimit: 1600,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          phaser: ["phaser"],
+          charts: ["recharts"],
+          firebase: ["firebase/app", "firebase/auth"],
+        },
+      },
+    },
   },
 });
